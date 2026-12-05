@@ -6,7 +6,7 @@ A Python pipeline that turns a space topic into a ready-to-post vertical short. 
   <img src="docs/demo.jpg" width="280" alt="Example output frame">
 </p>
 
-▶️ **[Watch an example video](https://www.youtube.com/shorts/CgK8PqUxZAQ)**
+
 
 ## How it works
 
