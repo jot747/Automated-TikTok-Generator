@@ -1,118 +1,75 @@
 # Automated TikTok Generator
 
-## Overview
-This project automates the creation of short, engaging TikTok videos featuring space-themed footage. It downloads copyright-free space videos, generates a script using AI, converts the script into a voiceover, adds subtitles, and compiles everything into a final video.
+A Python pipeline that turns a space topic into a ready-to-post vertical short. One command produces a finished MP4 with an AI-written script, stock footage, an AI voiceover and word-timed captions.
 
-<img src="demo.jpg" width="300">
+<p align="center">
+  <img src="docs/demo.jpg" width="280" alt="Example output frame">
+</p>
 
+▶️ **[Watch an example video](https://www.youtube.com/shorts/CgK8PqUxZAQ)**
 
----
+## How it works
 
-## Features
-✅ **Download Copyright-Free Space Videos** (via Pixabay API or YouTube-DL)  
-✅ **Generate AI-based Scripts** (Azure OpenAI API)  
-✅ **Create AI Voiceovers** (Google Cloud TTS & Azure Cognitive Services)  
-✅ **Add Subtitles Dynamically**  
-✅ **Compile and Render the Final Video**  
+```
+ random topic ──► LLM script ──► Pixabay footage ──► 5s vertical clips ──► voiceover ──► captions ──► MP4
+   ("saturn")    Gemini / Azure     (REST API)        cut + resized         Azure / Google   MoviePy
+                    OpenAI                            to 1080×1920              TTS
+```
 
-Watch an example video here- 
-[![Watch the video](https://img.youtube.com/vi/CgK8PqUxZAQ/maxresdefault.jpg)](https://www.youtube.com/shorts/CgK8PqUxZAQ)
+1. **Script:** picks a space topic and asks an LLM for a short narration (under 114 words) that opens with a hook question. Google Gemini is the default and Azure OpenAI is optional.
+2. **Footage:** searches the **Pixabay API** for matching clips and downloads them.
+3. **Background:** cuts random 5-second segments, resizes them to 9:16 portrait (1080×1920) and joins them with **MoviePy**.
+4. **Voiceover:** narrates the script with **Azure Speech** (a deeper, slower voice set with SSML) or **Google Cloud Text-to-Speech** (WaveNet).
+5. **Captions and render:** splits the script into 3-word captions, spreads them evenly across the narration, loops or trims the footage to match the audio length, and renders an H.264/AAC MP4.
 
+## Setup
 
----
+Requires Python 3.9+ and [FFmpeg](https://ffmpeg.org/) (used by MoviePy).
 
-## Installation
-
-### Prerequisites
-Ensure you have Python installed along with the required libraries:
 ```sh
-pip install gtts yt_dlp google-cloud-texttospeech azure-cognitiveservices-speech openai moviepy requests
+git clone https://github.com/jot747/Automated-TikTok-Generator.git
+cd Automated-TikTok-Generator
+pip install -r requirements.txt
+cp .env.example .env   # then add your API keys
 ```
 
-You will also need API keys for:
-- **Pixabay API** (for downloading stock videos)
-- **Azure OpenAI API** (for script generation)
-- **Google Cloud TTS** (for voiceovers)
-- **Azure Cognitive Services** (for alternative voiceover generation)
+| Variable | Needed for |
+|----------|------------|
+| `PIXABAY_API_KEY` | Stock footage (always) |
+| `GEMINI_API_KEY` | Script generation (default); `GEMINI_MODEL` optionally overrides `gemini-2.5-flash` |
+| `AZURE_SPEECH_KEY`, `AZURE_SPEECH_REGION` | Voiceover (default) |
+| `AZURE_OPENAI_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT` | `--script azure` |
+| `GOOGLE_APPLICATION_CREDENTIALS` | `--voice google` |
 
----
+## Usage
 
-## How It Works
-### **1. Download Space-Themed Stock Videos**
-```python
-def downloadStockFootage(query):
-    url = f"https://pixabay.com/api/videos/?key={API_KEY}&q=space+{query}&per_page=14"
-    response = requests.get(url)
-    data = response.json()
-    # Process and download videos...
+```sh
+# Random topic, Gemini script, Azure voice
+python automated_tiktok.py
+
+# Pick the topic and providers
+python automated_tiktok.py --topic saturn --script azure --voice google --output saturn.mp4
 ```
-💡 *This function searches Pixabay for space-related clips and downloads them.*
 
-### **2. Generate AI-Based Script**
-```python
-def generateScriptGPT():
-    response = openai.completions.create(
-            model="gpt-4",
-            prompt="Write a captivating, under-one-minute script about space.",
-            max_tokens=150,
-            temperature=0.7
-        )
-    return response['choices'][0]['text'].strip()
+Downloaded footage goes in `downloaded_videos/`. Generated media is git-ignored.
+
+## Project structure
+
 ```
-💡 *This function uses Azure OpenAI GPT-4 to generate an interesting script.*
-
-### **3. Generate AI Voiceover**
-```python
-def generate_google_cloud_voiceover(script_text, output_audio_file):
-    synthesis_input = texttospeech.SynthesisInput(text=script_text)
-    voice = texttospeech.VoiceSelectionParams(
-        language_code="en-US", name="en-US-Wavenet-D"
-    )
-    response = client.synthesize_speech(input=synthesis_input, voice=voice, audio_config=audio_config)
-    with open(output_audio_file, "wb") as out:
-        out.write(response.audio_content)
+├── automated_tiktok.py   # The full pipeline
+├── requirements.txt
+├── .env.example          # Template for API keys
+└── docs/
+    └── demo.jpg
 ```
-💡 *This function converts text to speech using Google Cloud TTS.*
 
-### **4. Create Video with Subtitles**
-```python
-def create_video_with_voiceover(script_text, background_video_file, output_video_file):
-    audio_file = "voiceover.mp3"
-    generate_voiceover(script_text, audio_file)
-    video = VideoFileClip(background_video_file)
-    subtitles = create_subtitle_clips_dynamically(script_text, audio_file, video.size)
-    final_video = CompositeVideoClip([video, *subtitles]).with_audio(AudioFileClip(audio_file))
-    final_video.write_videofile(output_video_file, codec="libx264", audio_codec="aac")
-```
-💡 *This function adds subtitles, syncs voiceovers, and renders the final video.*
+## Ideas for next steps
 
----
+- Caption timing from real word timestamps (Azure Speech word-boundary events) instead of even spacing
+- More voices and topics, plus background music
+- Transitions between clips
+- Uploading directly to TikTok or YouTube Shorts
 
-## Example Usage
-Run the script with a chosen space topic:
-```python
-createBGVideo("final_tiktok.mp4")
-script = generateScriptGPT()
-create_video_with_voiceover(script, "final_tiktok.mp4", "output_tiktok.mp4")
-```
-This will generate a **TikTok-ready video** with dynamic subtitles and AI narration.
+## Tech
 
----
-
-## Output Example
-![Final Video Example](https://via.placeholder.com/800x400.png?text=Final+Video+Preview)
-
----
-
-## Future Improvements
-🔹 Add more AI voice options  
-🔹 Improve script generation logic for better storytelling  
-🔹 Enhance video transitions and effects  
-
----
-
-## License
-This project is open-source and free to use under the MIT license.
-
-🚀 **Happy Video Creation!** 🚀
-
+Python · MoviePy · Pixabay API · Google Gemini · Azure OpenAI · Azure AI Speech · Google Cloud Text-to-Speech

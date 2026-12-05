@@ -1,0 +1,19 @@
+# Secrets
+.env
+*.json
+
+# Generated media
+downloaded_videos/
+*.mp4
+*.mp3
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
