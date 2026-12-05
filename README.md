@@ -45,22 +45,28 @@ cp .env.example .env   # then add your API keys
 
 ```sh
 # Random topic, Gemini script, Azure voice
-python automated_tiktok.py
+python -m tiktok_generator
 
 # Pick the topic and providers
-python automated_tiktok.py --topic saturn --script azure --voice google --output saturn.mp4
+python -m tiktok_generator --topic saturn --script azure --voice google --output saturn.mp4
 ```
 
-Downloaded footage goes in `downloaded_videos/`. Generated media is git-ignored.
+Finished videos are saved in `output/` and downloaded footage in `downloaded_videos/`. Both folders are git-ignored.
 
 ## Project structure
 
 ```
-├── automated_tiktok.py   # The full pipeline
+├── tiktok_generator/
+│   ├── __main__.py       # Command-line entry point – runs the pipeline
+│   ├── config.py         # Paths, video settings, topics, env-var helper
+│   ├── script_writer.py  # Step 1 – LLM script (Gemini / Azure OpenAI)
+│   ├── footage.py        # Steps 2-3 – Pixabay download + vertical background
+│   ├── voiceover.py      # Step 4 – Azure Speech / Google Cloud TTS
+│   └── video.py          # Step 5 – captions, audio sync, final render
+├── docs/
+│   └── demo.jpg
 ├── requirements.txt
-├── .env.example          # Template for API keys
-└── docs/
-    └── demo.jpg
+└── .env.example          # Template for API keys
 ```
 
 ## Ideas for next steps
