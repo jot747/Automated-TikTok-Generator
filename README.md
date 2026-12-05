@@ -36,7 +36,7 @@ cp .env.example .env   # then add your API keys
 | Variable | Needed for |
 |----------|------------|
 | `PIXABAY_API_KEY` | Stock footage (always) |
-| `GEMINI_API_KEY` | Script generation (default) |
+| `GEMINI_API_KEY` | Script generation (default); `GEMINI_MODEL` optionally overrides `gemini-2.5-flash` |
 | `AZURE_SPEECH_KEY`, `AZURE_SPEECH_REGION` | Voiceover (default) |
 | `AZURE_OPENAI_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT` | `--script azure` |
 | `GOOGLE_APPLICATION_CREDENTIALS` | `--voice google` |

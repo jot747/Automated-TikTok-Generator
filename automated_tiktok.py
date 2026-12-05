@@ -68,11 +68,13 @@ SCRIPT_PROMPT = (
 
 
 def generate_script_gemini(topic):
-    import google.generativeai as genai
+    from google import genai
 
-    genai.configure(api_key=require_env("GEMINI_API_KEY"))
-    model = genai.GenerativeModel("gemini-1.5-flash")
-    response = model.generate_content(SCRIPT_PROMPT.format(topic=topic))
+    client = genai.Client(api_key=require_env("GEMINI_API_KEY"))
+    response = client.models.generate_content(
+        model=os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
+        contents=SCRIPT_PROMPT.format(topic=topic),
+    )
     return response.text.strip()
 
 
