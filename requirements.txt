@@ -1,0 +1,8 @@
+moviepy>=2.0
+requests
+python-dotenv
+google-generativeai
+azure-cognitiveservices-speech
+# Optional providers
+openai>=1.0
+google-cloud-texttospeech

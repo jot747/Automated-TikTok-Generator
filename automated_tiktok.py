@@ -1,404 +1,284 @@
+"""
+Automated TikTok Generator
+
+Pipeline:
+  1. Pick a random space topic and write a short narration script with an LLM
+     (Google Gemini by default, or Azure OpenAI).
+  2. Download matching stock footage from the Pixabay API.
+  3. Cut random 5-second clips, resize them to 1080x1920 and join them.
+  4. Turn the script into a voiceover (Azure Speech by default, or Google Cloud TTS).
+  5. Add word-timed captions and render the final MP4 with MoviePy.
+
+API keys are read from environment variables (or a .env file). See .env.example.
+"""
+
+import argparse
 import os
-from gtts import gTTS
-from moviepy import VideoFileClip, AudioFileClip, TextClip, CompositeVideoClip
-import yt_dlp  # Updated import for yt-dlp
-from google.cloud import texttospeech
-import google.generativeai as genai
-from moviepy import VideoFileClip, concatenate_videoclips
-import azure.cognitiveservices.speech as speechsdk
 import random
-import openai
+
 import requests
+from moviepy import (
+    AudioFileClip,
+    CompositeVideoClip,
+    TextClip,
+    VideoFileClip,
+    concatenate_videoclips,
+    vfx,
+)
 
-# Your Pixabay API key
-API_KEY = 'your key'
-AZURE_CHAT_KEY='your key'
+try:  # Optional: load keys from a .env file if python-dotenv is installed
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
-# Step 1: Download a Copyright-Free Space Video
-def download_space_video(url, output_file):
-    print("Downloading space video...")
-    
-    ydl_opts = {
-        'format': 'best',  # Download best quality video
-        'outtmpl': output_file,  # Specify the output file
-    }
-    
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
-    
-    
-    
-    print("Video downloaded successfully!")
-    
 
-def createBGVideo(output_file):
-    global topic 
-    
-    folder_path = '/Users/jotham/Desktop/Code/stock1'  # Replace with your folder path
-    folder_path='/Users/jotham/Desktop/Code/downloaded_videos'
-    
-    print(topic)
-    downloadStockFootage(topic)
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloaded_videos")
 
-    # Get a list of video files in the folder (you can filter by .mp4 or other formats)
-    video_files = [f for f in os.listdir(folder_path) if f.endswith(('.mp4', '.mov', '.avi'))]
+VERTICAL_SIZE = (1080, 1920)  # 9:16 portrait
+CLIP_LENGTH = 5               # Seconds taken from each stock clip
+NUM_CLIPS = 12                # Number of clips stitched into the background
 
-    # Randomly select a few videos (e.g., 5) from the folder
-    num_videos_to_cut = 12  # Change this to select more or fewer videos
-    selected_videos = random.sample(video_files, num_videos_to_cut)
+TOPICS = [
+    "mars", "venus", "mercury", "saturn", "jupiter", "neptune", "uranus",
+    "pluto", "blackholes", "exoplanets", "sun",
+    "space mission by nasa", "space mission by soviet union",
+]
 
-    # Desired output resolution for vertical videos
-    output_width = 1080
-    output_height = 1920  # Standard vertical resolution (9:16 aspect ratio)
 
-    # List to store video clips after cutting and resizing
+def require_env(name):
+    value = os.environ.get(name)
+    if not value:
+        raise RuntimeError(f"Missing environment variable {name}. See .env.example.")
+    return value
+
+
+# --------------------------------------------------------------------------- #
+# 1. Script generation
+# --------------------------------------------------------------------------- #
+
+SCRIPT_PROMPT = (
+    "Write a captivating, under-one-minute (under 114 words) script about a space topic, "
+    "preferably an interesting fact about {topic}. Begin with a thought-provoking question "
+    "to grab attention, followed by an engaging description of the subject. Use clear and "
+    "simple language with vivid imagery, so it can be easily understood and appreciated "
+    "by a broad audience. Return only the narration text."
+)
+
+
+def generate_script_gemini(topic):
+    import google.generativeai as genai
+
+    genai.configure(api_key=require_env("GEMINI_API_KEY"))
+    model = genai.GenerativeModel("gemini-1.5-flash")
+    response = model.generate_content(SCRIPT_PROMPT.format(topic=topic))
+    return response.text.strip()
+
+
+def generate_script_azure(topic):
+    from openai import AzureOpenAI
+
+    client = AzureOpenAI(
+        api_key=require_env("AZURE_OPENAI_KEY"),
+        azure_endpoint=require_env("AZURE_OPENAI_ENDPOINT"),
+        api_version="2024-02-01",
+    )
+    response = client.chat.completions.create(
+        model=require_env("AZURE_OPENAI_DEPLOYMENT"),
+        messages=[{"role": "user", "content": SCRIPT_PROMPT.format(topic=topic)}],
+        max_tokens=200,
+        temperature=0.7,
+    )
+    return response.choices[0].message.content.strip()
+
+
+# --------------------------------------------------------------------------- #
+# 2-3. Background footage
+# --------------------------------------------------------------------------- #
+
+def download_stock_footage(topic):
+    """Download up to 14 matching clips from Pixabay into DOWNLOAD_DIR."""
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    query = f"space {topic}"
+    print(f"Searching Pixabay for '{query}'...")
+
+    response = requests.get(
+        "https://pixabay.com/api/videos/",
+        params={"key": require_env("PIXABAY_API_KEY"), "q": query, "per_page": 14},
+        timeout=30,
+    )
+    response.raise_for_status()
+    hits = response.json().get("hits", [])
+
+    if not hits:
+        print("No videos found.")
+        return
+
+    for index, hit in enumerate(hits, start=1):
+        video_url = hit["videos"]["large"]["url"]
+        download_path = os.path.join(DOWNLOAD_DIR, f"video_{index}.mp4")
+        with requests.get(video_url, stream=True, timeout=60) as video_response:
+            with open(download_path, "wb") as f:
+                for chunk in video_response.iter_content(chunk_size=1024 * 64):
+                    f.write(chunk)
+        print(f"Downloaded {download_path}")
+
+
+def create_background_video(topic, output_file):
+    """Stitch random 5-second vertical clips into one background video."""
+    download_stock_footage(topic)
+
+    video_files = [
+        f for f in os.listdir(DOWNLOAD_DIR) if f.endswith((".mp4", ".mov", ".avi"))
+    ]
+    if not video_files:
+        raise RuntimeError(f"No video files found in {DOWNLOAD_DIR}")
+
+    selected = random.sample(video_files, min(NUM_CLIPS, len(video_files)))
     clips = []
 
-    # Process each video file
-    for video_file in selected_videos:
-        video_path = os.path.join(folder_path, video_file)
-        clip = VideoFileClip(video_path)
-
-        # Check if the video is long enough to cut (at least 10 seconds)
-        if clip.duration > 5:
-            # Cut the video to a random segment (10 seconds)
-            start_time = random.randint(0, int(clip.duration - 5))  # Random start time
-            end_time = start_time + 5  # End time (10 seconds after start time)
-            cut_clip = clip.subclipped(start_time, end_time)
-            
-            vertical_size = (1080, 1920)  # Define your desired vertical resolutions
-            cut_clip = cut_clip.resized(vertical_size)
-
-
-            clips.append(cut_clip)
+    for video_file in selected:
+        clip = VideoFileClip(os.path.join(DOWNLOAD_DIR, video_file))
+        if clip.duration > CLIP_LENGTH:
+            start = random.randint(0, int(clip.duration - CLIP_LENGTH))
+            clips.append(clip.subclipped(start, start + CLIP_LENGTH).resized(VERTICAL_SIZE))
         else:
-            print(f"Video {video_file} is too short, skipping...")
+            print(f"{video_file} is too short, skipping...")
 
-    # Concatenate the clips into one video
-    if clips:
-        # Concatenate clips
-        final_clip = concatenate_videoclips(clips, method="compose")
+    if not clips:
+        raise RuntimeError("No clips were long enough to use.")
 
-        # Save the final video
-        #output_path = 'output_video_vertical.mp4'  # Path where the final video will be saved
-        final_clip.write_videofile(output_file, codec="libx264", fps=30)
-
-        print(f"Vertical video created successfully! Saved as {output_file}")
-    else:
-        print("No valid video clips found to combine.")
+    final_clip = concatenate_videoclips(clips, method="compose")
+    final_clip.write_videofile(output_file, codec="libx264", fps=30)
+    print(f"Background video saved as {output_file}")
 
 
-def downloadStockFootage(query):
-    
-    search="space "+query
-    print(search)
-    
-    url = f"https://pixabay.com/api/videos/?key={API_KEY}&q={search}&per_page=14"
-    response = requests.get(url)
-    data = response.json()
-    download_folder="downloaded_videos"
+# --------------------------------------------------------------------------- #
+# 4. Voiceover
+# --------------------------------------------------------------------------- #
 
-    if 'hits' in data and len(data['hits']) > 0:
-        for index, hit in enumerate(data['hits']):
-            # Use 'large' for the highest available quality
-            video_url = hit['videos']['large']['url']
-            video_response = requests.get(video_url, stream=True)
-            
-            # Save each video with a unique filename
-            download_path = f"{download_folder}/video_{index + 1}.mp4"
-            with open(download_path, 'wb') as file:
-                for chunk in video_response.iter_content(chunk_size=1024):
-                    if chunk:
-                        file.write(chunk)
-            print(f"Video {index + 1} downloaded successfully: {download_path}")
-    else:
-        print("No videos found.")
-    
+def generate_voiceover_azure(script_text, output_audio_file):
+    """Narrate with Azure Speech using a deeper, slower SSML style."""
+    import azure.cognitiveservices.speech as speechsdk
 
-# Step 2: Generate the Voiceover
-def generate_voiceover(script_text, output_audio_file):
-
-    speech_key = "your key"
-    service_region = "eastus"
-
-
-    if not speech_key or not service_region:
-        raise ValueError("API key or region is missing. Set them as environment variables.")
-
-    # Create the Speech Config
-    speech_config = speechsdk.SpeechConfig(subscription=speech_key, region=service_region)
-
-    # Choose a narratorial voice
-    speech_config.speech_synthesis_voice_name = "en-GB-RyanNeural"  # Replace with your preferred voice
-
-    # Configure output file
+    speech_config = speechsdk.SpeechConfig(
+        subscription=require_env("AZURE_SPEECH_KEY"),
+        region=os.environ.get("AZURE_SPEECH_REGION", "eastus"),
+    )
     audio_config = speechsdk.audio.AudioOutputConfig(filename=output_audio_file)
     synthesizer = speechsdk.SpeechSynthesizer(speech_config=speech_config, audio_config=audio_config)
 
-    # Use SSML for narration style
-    narration_ssml = f"""
+    ssml = f"""
     <speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>
         <voice name='en-GB-RyanNeural'>
-            <prosody pitch='-10%' rate='0.85'>
-            {script_text}
-            </prosody>
+            <prosody pitch='-10%' rate='0.85'>{script_text}</prosody>
         </voice>
     </speak>
     """
+    result = synthesizer.speak_ssml_async(ssml).get()
+    if result.reason != speechsdk.ResultReason.SynthesizingAudioCompleted:
+        raise RuntimeError(f"Azure speech synthesis failed: {result.reason}")
 
-    # Generate TTS audio
-    result = synthesizer.speak_ssml_async(narration_ssml).get()
-    
 
-def generate_google_cloud_voiceover(script_text, output_audio_file):
-    # Initialize the Google Cloud TTS client
+def generate_voiceover_google(script_text, output_audio_file):
+    """Narrate with Google Cloud Text-to-Speech (WaveNet voice).
+
+    Uses Application Default Credentials (GOOGLE_APPLICATION_CREDENTIALS).
+    """
+    from google.cloud import texttospeech
+
     client = texttospeech.TextToSpeechClient()
-
-    # Configure the voice request (e.g., choose a specific voice, language, and SSML)
-    synthesis_input = texttospeech.SynthesisInput(text=script_text)
-    voice = texttospeech.VoiceSelectionParams(
-        language_code="en-US", 
-        name="en-US-Wavenet-D"  # Wavenet voices are more natural
-    )
-    audio_config = texttospeech.AudioConfig(
-        audio_encoding=texttospeech.AudioEncoding.MP3
-    )
-
-    # Make the request
     response = client.synthesize_speech(
-        input=synthesis_input,
-        voice=voice,
-        audio_config=audio_config
+        input=texttospeech.SynthesisInput(text=script_text),
+        voice=texttospeech.VoiceSelectionParams(language_code="en-US", name="en-US-Wavenet-D"),
+        audio_config=texttospeech.AudioConfig(audio_encoding=texttospeech.AudioEncoding.MP3),
     )
-
-    # Write the audio to the output file
     with open(output_audio_file, "wb") as out:
         out.write(response.audio_content)
-    
-    print(f"Voiceover saved to {output_audio_file}")
-
-# Example usage
 
 
-def create_subtitle_clips_dynamically(script_text, audio_file, video_size, font_size=95, font_color="yellow", border_color="black", stroke_width=6):
-    print("Creating subtitles...")
+# --------------------------------------------------------------------------- #
+# 5. Captions and final render
+# --------------------------------------------------------------------------- #
+
+def create_subtitle_clips(script_text, audio_duration, video_size, words_per_caption=3,
+                          font_size=95, font_color="yellow", border_color="black", stroke_width=6):
+    """Split the script into short captions spread evenly across the narration."""
     words = script_text.split()
-    words_per_frame = 3
-    word_groups = [' '.join(words[i:i + words_per_frame]) for i in range(0, len(words), words_per_frame)]
+    groups = [" ".join(words[i:i + words_per_caption]) for i in range(0, len(words), words_per_caption)]
+    duration = audio_duration / len(groups)
 
-    # Analyze audio timing
-    audio_clip = AudioFileClip(audio_file)
-    audio_duration = audio_clip.duration
-
-    # Calculate duration per subtitle
-    duration_per_group = audio_duration / len(word_groups)
-    subtitle_clips = []
-
-    for i, group in enumerate(word_groups):
-        start_time = i * duration_per_group
-        end_time = start_time + duration_per_group
-
-        # Create the subtitle with styles
-        subtitle = TextClip(
-            text=group,
-            font="Arial",
-            font_size=font_size,
-            color=font_color,
-            stroke_color=border_color,
-            stroke_width=stroke_width,
-            size=(video_size[0], None),
-        ).with_position(("center", video_size[1] - 450))  # Adjust the position
-
-        subtitle = subtitle.with_duration(duration_per_group).with_start(start_time)
-        subtitle_clips.append(subtitle)
-
-    print("Subtitles created dynamically!")
-    return subtitle_clips
-
-
-
-
-# Step 3: Create Subtitles (2 words at a time)
-def create_subtitle_clips(script_text, audio_duration, video_size, font_size=95, font_color="yellow", border_color="black", stroke_width=6):
-    print("Creating subtitles...")
-    words = script_text.split()
-    wordsPerFrame=3
-    word_pairs = [' '.join(words[i:i+wordsPerFrame]) for i in range(0, len(words), wordsPerFrame)]  # 2 words per line
-    
-    # Adjust the subtitle duration based on the audio duration and number of word pairs
-    duration_per_line = audio_duration / len(word_pairs)
-    subtitle_clips = []
-    
-    # Vertically center the text
-    y_position = video_size[1] // 2  # Center vertically (half the video height)
-
-    for i, pair in enumerate(word_pairs):
-        start_time = i * duration_per_line
-        end_time = start_time + duration_per_line
-        
-        # Create the subtitle with yellow text and black border
-        subtitle = TextClip(
-            text=pair,
-            font="Arial",  # Ensure this is a valid font on your system
-            font_size=font_size,
-            color=font_color,
-            stroke_color=border_color,  # Border color (black)
-            stroke_width=stroke_width,  # Border width
-            size=(video_size[0], None),  # Full width of the video
+    captions = []
+    for i, group in enumerate(groups):
+        caption = (
+            TextClip(
+                text=group,
+                font="Arial",
+                font_size=font_size,
+                color=font_color,
+                stroke_color=border_color,
+                stroke_width=stroke_width,
+                size=(video_size[0], None),
+            )
+            .with_position(("center", video_size[1] - 450))
+            .with_duration(duration)
+            .with_start(i * duration)
         )
-        
-        # Adjust vertical positioning if necessary
-        subtitle = subtitle.with_position(("center", y_position - subtitle.size[1] // 2))  # Center vertically
-        subtitle = subtitle.with_duration(duration_per_line).with_start(start_time)
-        
-        subtitle_clips.append(subtitle)
-    
-    print("Subtitles created!")
-    return subtitle_clips
+        captions.append(caption)
+    return captions
 
 
-# Step 4: Assemble the Video
-def create_video_with_voiceover(script_text, background_video_file, output_video_file):
-    # Generate the voiceover
-    audio_file = "voiceover.mp3"
-    generate_voiceover(script_text, audio_file)
-    #generate_google_cloud_voiceover(script_text, audio_file)
-
-    
-    # Load the background video
-    video = VideoFileClip(background_video_file)
-    video_duration = video.duration
-    
-    # Load the voiceover audio
-    audio = AudioFileClip(audio_file)
-    audio_duration = audio.duration
-
-    # Adjust video duration to match audio duration
-    if video_duration < audio_duration:
-        # If video is shorter than audio, extend the video by repeating the last frame or adding black frames
-        video = video.fx(vfx.loop, duration=audio_duration)
+def create_video_with_voiceover(script_text, background_video_file, output_video_file, voice="azure"):
+    audio_file = os.path.join(BASE_DIR, "voiceover.mp3")
+    if voice == "google":
+        generate_voiceover_google(script_text, audio_file)
     else:
-        # If video is longer than audio, trim the video to match audio duration
-        video = video.subclipped(0, audio_duration)
-    
-    video_size = video.size
-    
-    # Resize to vertical format (e.g., 1080x1920 for portrait)
-    vertical_size = (1080, 1920)  # Define your desired vertical resolution
-    video = video.resized(vertical_size)
-    
-    # Create subtitles
-    subtitles = create_subtitle_clips_dynamically(script_text, audio_file, vertical_size)
-    
-    # Add the voiceover to the video
-    video = video.with_audio(audio)
-    
-    # Combine video and subtitles
-    final_video = CompositeVideoClip([video, *subtitles])
-    
-    # Write the final video
+        generate_voiceover_azure(script_text, audio_file)
+
+    video = VideoFileClip(background_video_file)
+    audio = AudioFileClip(audio_file)
+
+    # Match the video length to the narration
+    if video.duration < audio.duration:
+        video = video.with_effects([vfx.Loop(duration=audio.duration)])
+    else:
+        video = video.subclipped(0, audio.duration)
+
+    video = video.resized(VERTICAL_SIZE).with_audio(audio)
+    captions = create_subtitle_clips(script_text, audio.duration, VERTICAL_SIZE)
+
     print("Rendering final video...")
-    final_video.write_videofile(output_video_file, codec="libx264", audio_codec="aac")
-    
-    # Clean up temporary audio file
+    CompositeVideoClip([video, *captions]).write_videofile(
+        output_video_file, codec="libx264", audio_codec="aac"
+    )
+
     os.remove(audio_file)
-    print("Video creation complete!")
-    
-    
-def generateScriptGPT():
-    
-    openai.api_type = "azure"
-    openai.api_base = "https://chatj.openai.azure.com/"  # Replace with your endpoint
-    openai.api_version = "2023-05-15"  
-    openai.api_key = AZURE_CHAT_KEY # Replace with your API key
-
-    deployment_name = "your-deployment-name"  # Replace with your deployment name
-
-    # List of different prompt starters
-    prompt_starters = [
-        "Did you know that...",
-        "What if I told you...",
-        "Here’s something fascinating:",
-        "Imagine this:",
-        "The universe is full of mysteries, like...",
-        "Let’s talk about something extraordinary:",
-        "Here’s a mind-blowing fact:",
-        "Have you ever considered that...",
-        "The cosmos hides secrets like...",
-        "Let me amaze you with this:"
-    ]
-
-    starter = random.choice(prompt_starters)
-
-    # Construct the full prompt
-    prompt = f"{starter} The vastness of space and its wonders."
-
-    # Send request to Azure OpenAI
-    response = openai.completions.create(
-            model="gpt-4",  # or use another model of your choice
-            prompt="Write a captivating, under-one-minute script about space.",
-            max_tokens=150,
-            temperature=0.7
-        )
-    script = response['choices'][0]['text'].strip()
-    print(script)
-    return script
-
-    # Extract and return the response
-    print(response['choices'][0]['message']['content'])
-    return response['choices'][0]['message']['content']
+    print(f"Done! Saved as {output_video_file}")
 
 
-        
-    
-def generateScript():
-    #generateScriptGPT()
-    global topic
-    
-    subjects=["mars","venus","mercury","saturn","jupiter","neptune","uranus","pluto","blackholes","exoplanets","sun","space mission by nasa","space mission by soviet union"]
-    # subjects = [
-    # "mars", "venus", "mercury", "saturn", "jupiter", "neptune", "uranus", 
-    # "pluto", "blackholes", "exoplanets", "sun", "space mission by nasa", 
-    # "space mission by soviet union", "asteroids", "comets", "moon", 
-    # "galaxies", "the milky way", "solar eclipse", "lunar eclipse", 
-    # "astronauts", "dark matter", "cosmic rays", "nebulae", "supernova", 
-    # "space exploration history", "space telescopes", "gravitational waves"]
-    
-    subject = random.choice(subjects)
-    topic=subject
-    
-    
+# --------------------------------------------------------------------------- #
+
+def main():
+    parser = argparse.ArgumentParser(description="Generate a narrated, captioned space TikTok.")
+    parser.add_argument("--topic", choices=TOPICS, help="Space topic (random if omitted)")
+    parser.add_argument("--script", choices=["gemini", "azure"], default="gemini",
+                        help="LLM used to write the script (default: gemini)")
+    parser.add_argument("--voice", choices=["azure", "google"], default="azure",
+                        help="Text-to-speech service (default: azure)")
+    parser.add_argument("--output", default="space_tiktok.mp4", help="Output video file")
+    args = parser.parse_args()
+
+    topic = args.topic or random.choice(TOPICS)
+    print(f"Topic: {topic}")
+
+    script = generate_script_azure(topic) if args.script == "azure" else generate_script_gemini(topic)
+    print(f"\nScript:\n{script}\n")
+
+    background = os.path.join(BASE_DIR, "background.mp4")
+    create_background_video(topic, background)
+    create_video_with_voiceover(script, background, args.output, voice=args.voice)
 
 
-    genai.configure(api_key="AIzaSyBOfFSYxtJZlG66m370mPR-3kJ7Sf3vkDQ")
-    model = genai.GenerativeModel("gemini-1.5-flash")
-    response = model.generate_content(f'''Write a captivating, under-one-minute (under 114 words) script about a space topic preferably an intresting fact about {subject}
-                                      Begin with a thought-provoking question to grab attention, followed by an engaging description of the subject.  
-                                      Use clear and simple language, with vivid imagery, and aim for a narrative that can be easily understood and appreciated by a broad audience.''')
-
-
-    #response=model.generate_content("Intersting video script text for why saturn has rings must be under 45 seconds")
-
-    print(response.text)
-    return response.text
-
-# Main script
 if __name__ == "__main__":
-    # Script text
-    
-    topic=""
-    script = generateScript()
-    
-    
-    # URL of a copyright-free space video (replace with a valid URL)
-    background_video = "space_video1.mp4"
-    output_video = "space_exploration_video.mp4"
-    
-    # Download the video
-    #download_space_video(video_url, background_video)
-    
-    
-    createBGVideo(background_video)
-    
-    # Create the video
-    create_video_with_voiceover(script, background_video, output_video)
+    main()
